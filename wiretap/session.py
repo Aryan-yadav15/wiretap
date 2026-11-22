@@ -224,6 +224,12 @@ class Task:
         self.prompt_tried = False   # looked for a missing prompt in the transcript already
 
 
+def _desc(ti):
+    """The short description Claude Code asks for with each command, or None."""
+    d = " ".join(str(ti.get("description") or "").split())
+    return d[:160] or None
+
+
 class Session:
     def __init__(self, sid, source):
         self.id = sid
@@ -234,6 +240,8 @@ class Session:
         self.shell_cwd = None       # where Claude's shell is after its last `cd`
         self.tasks = []
         self.last_shell = 0
+        self.last_desc = None       # what Claude said its latest shell command is for
+        self.shell_started = 0      # when it started
 
     def task(self, t):
         if not self.tasks:
@@ -385,7 +393,8 @@ class Sessions:
             if tool == "Bash":
                 sess.last_shell = now
                 # only PostToolUse records the step, so show a slow command (a DB query, a build) while it runs
-                task.running = {"text": re.sub(r"^\s*cd\s+\S+\s*&&\s*", "", ti.get("command") or "")[:300], "t": now}
+                task.running = {"text": re.sub(r"^\s*cd\s+\S+\s*&&\s*", "", ti.get("command") or "")[:300], "t": now, "desc": _desc(ti)}
+                sess.last_desc, sess.shell_started = _desc(ti), now
                 return True
             return False
         task.running = None
@@ -431,73 +440,15 @@ class Sessions:
             self.apply_change(sess, task, fid, old, new, add, dele)
             return True
         if tool == "Bash":
-            cmd = ti.get("command") or ""
-            sess.last_shell = now
-            if TEST_CMD.search(strip_heredocs(cmd)):
-                out = ""
-                if isinstance(tr, dict):
-                    out = (tr.get("stdout") or "") + "\n" + (tr.get("stderr") or "")
-                elif isinstance(tr, str):
-                    out = tr
-                res = parse_tests(out)
-                if res or not (task.tests and task.tests.get("failed") is not None):
-                    # a later run that prints no summary (`pytest | grep warning`) keeps the last real result
-                    task.tests = {"cmd": cmd[:200], **(res or {"passed": None, "failed": None})}
-                self._event(sess, task, "test", text=cmd[:200], **(res or {}))
-                return True
-            out = (tr.get("stdout") or "") if isinstance(tr, dict) else (tr if isinstance(tr, str) else "")
-            if re.search(r"\bgit\s+commit\b", strip_heredocs(cmd)):
-                # a commit lists files in its output, which would otherwise read as search hits
-                sess.shell_cwd = final_cwd(cmd, sess.shell_cwd or sess.cwd or "/")
-                self._event(sess, task, "run", text=re.sub(r"^\s*cd\s+\S+\s*&&\s*", "", cmd)[:2000])
-                return True
-            # Claude Code's shell keeps its directory between commands, so follow `cd` across calls
-            base = sess.shell_cwd or sess.cwd or "/"
-            named, hits, lines, search, ranges = shell_files(cmd, base, out)
-            sess.shell_cwd = final_cwd(cmd, base)
-            ids = {p: self.file_id(p) for p in set(named) | set(hits) | set(lines) | set(ranges)}
-
-            def fns_by_file(by_path):
-                acc = {}
-                for p, rs in by_path.items():
-                    fid, app, rel = ids[p]
-                    if fid:
-                        acc.setdefault(fid, []).extend(self.fns_at(app, rel, rs))
-                return acc
-            seen_in, read_in = fns_by_file(lines), fns_by_file(ranges)
-            named = list(dict.fromkeys(f for f in (ids[p][0] for p in named) if f))
-            hits = [f for f in dict.fromkeys(ids[p][0] for p in hits) if f]
-            # kept long: the page reads table names out of DB queries, which come after the connection setup
-            text = re.sub(r"^\s*cd\s+\S+\s*&&\s*", "", cmd)[:2000]
-            if search:
-                # sed/head reads sharing the command with a grep get their own read events
-                for fid, names in read_in.items():
-                    names = list(dict.fromkeys(names))
-                    task.reads.add(fid)
-                    self.look(task, fid, names, "read")
-                    self._event(sess, task, "read", file=fid, via="shell", seen=names or None)
-                # a search: grep -n hits name the functions the words were found in
-                found = list(dict.fromkeys(hits + named))
-                for fid in found:
-                    task.reads.add(fid)
-                for fid, names in seen_in.items():
-                    names = list(dict.fromkeys(names))
-                    if len(found) <= 6 and len(names) <= 5:   # a search matching everywhere says nothing
-                        self.look(task, fid, names, "found")
-                self._event(sess, task, "search", text=text, pattern=search[0][:120], where=search[1][:80] or None,
-                            files=found[:20], n=len(found),
-                            seen=[{"file": f, "names": n[:4]} for f, n in seen_in.items() if n][:6] or None)
-                return True
-            for fid in named:
-                task.reads.add(fid)
-                names = list(dict.fromkeys(read_in.get(fid, []) + seen_in.get(fid, [])))
-                self.look(task, fid, names, "read")
-                self._event(sess, task, "read", file=fid, via="shell", seen=names or None)
-            if hits:
-                task.reads.update(hits[:8])
-                self._event(sess, task, "search", text=text, files=hits[:20], n=len(hits))
-            elif not named:
-                self._event(sess, task, "run", text=text)
+            # the one-line description Claude gives each command says what the step is for; every step it makes keeps it
+            n = len(task.events)
+            self._on_bash(sess, task, ti, tr, now)
+            # a command that edited files (a script, sed -i) already shows as those edits, not as one more step
+            if [e["k"] for e in task.events[n:]] == ["run"] and any(
+                    e.get("via") == "shell" and e["t"] >= sess.shell_started for e in task.events[:n]):
+                task.events.pop()
+            for ev in task.events[n:] if _desc(ti) else ():
+                ev.setdefault("desc", _desc(ti))
             return True
         if tool in ("Grep", "Glob"):
             names = tr.get("filenames") if isinstance(tr, dict) else None
@@ -510,6 +461,76 @@ class Sessions:
                         where=where[:80] or None, files=found[:20] or None, n=len(found) or None)
             return True
         return False
+
+    def _on_bash(self, sess, task, ti, tr, now):
+        cmd = ti.get("command") or ""
+        sess.last_shell = now
+        if TEST_CMD.search(strip_heredocs(cmd)):
+            out = ""
+            if isinstance(tr, dict):
+                out = (tr.get("stdout") or "") + "\n" + (tr.get("stderr") or "")
+            elif isinstance(tr, str):
+                out = tr
+            res = parse_tests(out)
+            if res or not (task.tests and task.tests.get("failed") is not None):
+                # a later run that prints no summary (`pytest | grep warning`) keeps the last real result
+                task.tests = {"cmd": cmd[:200], **(res or {"passed": None, "failed": None})}
+            self._event(sess, task, "test", text=cmd[:200], **(res or {}))
+            return True
+        out = (tr.get("stdout") or "") if isinstance(tr, dict) else (tr if isinstance(tr, str) else "")
+        if re.search(r"\bgit\s+commit\b", strip_heredocs(cmd)):
+            # a commit lists files in its output, which would otherwise read as search hits
+            sess.shell_cwd = final_cwd(cmd, sess.shell_cwd or sess.cwd or "/")
+            self._event(sess, task, "run", text=re.sub(r"^\s*cd\s+\S+\s*&&\s*", "", cmd)[:2000])
+            return True
+        # Claude Code's shell keeps its directory between commands, so follow `cd` across calls
+        base = sess.shell_cwd or sess.cwd or "/"
+        named, hits, lines, search, ranges = shell_files(cmd, base, out)
+        sess.shell_cwd = final_cwd(cmd, base)
+        ids = {p: self.file_id(p) for p in set(named) | set(hits) | set(lines) | set(ranges)}
+
+        def fns_by_file(by_path):
+            acc = {}
+            for p, rs in by_path.items():
+                fid, app, rel = ids[p]
+                if fid:
+                    acc.setdefault(fid, []).extend(self.fns_at(app, rel, rs))
+            return acc
+        seen_in, read_in = fns_by_file(lines), fns_by_file(ranges)
+        named = list(dict.fromkeys(f for f in (ids[p][0] for p in named) if f))
+        hits = [f for f in dict.fromkeys(ids[p][0] for p in hits) if f]
+        # kept long: the page reads table names out of DB queries, which come after the connection setup
+        text = re.sub(r"^\s*cd\s+\S+\s*&&\s*", "", cmd)[:2000]
+        if search:
+            # sed/head reads sharing the command with a grep get their own read events
+            for fid, names in read_in.items():
+                names = list(dict.fromkeys(names))
+                task.reads.add(fid)
+                self.look(task, fid, names, "read")
+                self._event(sess, task, "read", file=fid, via="shell", seen=names or None)
+            # a search: grep -n hits name the functions the words were found in
+            found = list(dict.fromkeys(hits + named))
+            for fid in found:
+                task.reads.add(fid)
+            for fid, names in seen_in.items():
+                names = list(dict.fromkeys(names))
+                if len(found) <= 6 and len(names) <= 5:   # a search matching everywhere says nothing
+                    self.look(task, fid, names, "found")
+            self._event(sess, task, "search", text=text, pattern=search[0][:120], where=search[1][:80] or None,
+                        files=found[:20], n=len(found),
+                        seen=[{"file": f, "names": n[:4]} for f, n in seen_in.items() if n][:6] or None)
+            return True
+        for fid in named:
+            task.reads.add(fid)
+            names = list(dict.fromkeys(read_in.get(fid, []) + seen_in.get(fid, [])))
+            self.look(task, fid, names, "read")
+            self._event(sess, task, "read", file=fid, via="shell", seen=names or None)
+        if hits:
+            task.reads.update(hits[:8])
+            self._event(sess, task, "search", text=text, files=hits[:20], n=len(hits))
+        elif not named:
+            self._event(sess, task, "run", text=text)
+        return True
 
     def set_plan(self, sess, task, text):
         task.plan_text = text[:4000]
@@ -543,7 +564,9 @@ class Sessions:
         # A shell command run by Claude in the last few seconds probably made this change
         latest = self.latest()
         if latest and latest.source == "claude" and now - latest.last_shell < 15:
-            self.apply_change(latest, latest.task(now), fid, old, new, via="shell")
+            ev = self.apply_change(latest, latest.task(now), fid, old, new, via="shell")
+            if latest.last_desc:
+                ev["desc"] = latest.last_desc
             return True
         sess = self.get("editor", source="editor")
         task = sess.task(now)

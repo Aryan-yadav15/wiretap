@@ -329,6 +329,17 @@ class TestLiveSession(FixtureCase):
         self.assertEqual(t["events"][2]["text"], "Done: fee capped.")
         self.assertEqual(t["tests"]["passed"], 94)
 
+    def test_steps_keep_what_a_command_was_for(self):
+        state = State(self.config)
+        self.hook(state, hook_event_name="UserPromptSubmit", prompt="Cap the fee")
+        cmd = {"command": "grep -rn pay_later backend/app", "description": "Find where the  fee is worked out"}
+        self.hook(state, hook_event_name="PreToolUse", tool_name="Bash", tool_input=cmd)
+        task = state.sessions.by_id["s1"].tasks[-1]
+        self.assertEqual(task.running["desc"], "Find where the fee is worked out")
+        self.hook(state, hook_event_name="PostToolUse", tool_name="Bash", tool_input=cmd, tool_response={"stdout": ""})
+        self.hook(state, hook_event_name="PostToolUse", tool_name="Bash", tool_input={"command": "ls"})
+        self.assertEqual([e.get("desc") for e in task.events[1:]], ["Find where the fee is worked out", None])
+
     def test_stray_edit_and_imports(self):
         state = State(self.config)
         imports = state.graph["imports"]

@@ -1503,13 +1503,13 @@ function evText(e) {
     read: [['', 'read'], `${f}${seen ? ' · ' + seen : ''}`],
     search: [['', 'search'], e.pattern
       ? `“${trunc(e.pattern, 60)}”${e.where ? ' in ' + trunc(e.where, 40) : ''} → ${e.n ? (e.n === 1 && e.files?.[0] ? labelOf(e.files[0]) : plural(e.n, 'file')) : 'nothing found'}${seen ? ' · ' + seen : ''}`
-      : `“${trunc(e.text, 90)}”${e.n ? ` · found in ${plural(e.n, 'file')}` : ''}`],
-    run: [['', 'shell'], trunc(e.text, 90)],
+      : `${e.desc || `“${trunc(e.text, 90)}”`}${e.n ? ` · found in ${plural(e.n, 'file')}` : ''}`],
+    run: [['', 'shell'], e.desc || trunc(e.text, 90)],
     plan: [['new', 'plan'], `Plan ready · ${plural((e.files || []).length, 'file')}${e.new?.length ? `, ${e.new.length} new` : ''}`],
     create: [['down', 'new'], `${f} (+${e.add || 0})`],
-    edit: [[e.off ? 'risk' : 'acc', e.via === 'editor' ? 'you' : 'edit'], `${f}${e.add || e.dele ? ` (+${e.add || 0} −${e.dele || 0})` : ''}${fn ? ' · ' + fn : ''}${e.off ? ' · not in plan' : ''}${e.via === 'shell' ? ' · via shell' : ''}`],
+    edit: [[e.off ? 'risk' : 'acc', e.via === 'editor' ? 'you' : 'edit'], `${f}${e.add || e.dele ? ` (+${e.add || 0} −${e.dele || 0})` : ''}${fn ? ' · ' + fn : ''}${e.off ? ' · not in plan' : ''}${e.via === 'shell' ? ' · ' + (e.desc || 'via shell') : ''}`],
     delete: [['risk', 'deleted'], f],
-    test: [[e.failed ? 'risk' : 'down', 'test'], e.passed != null ? `${e.passed} passed, ${e.failed} failed` : trunc(e.text, 60)],
+    test: [[e.failed ? 'risk' : 'down', 'test'], e.passed != null ? `${e.passed} passed, ${e.failed} failed` : e.desc || trunc(e.text, 60)],
     stop: [['down', 'done'], 'Claude finished'],
     handback: [['new', 'helper'], trunc(e.text || 'A helper finished its part', 140)],
   }[e.k] || [['', e.k], ''];
@@ -1862,6 +1862,7 @@ function phasesOf(events) {
   });
   for (const ph of out) {
     const files = [...new Set(ph.ev.filter(e => ['edit', 'create', 'delete'].includes(e.k)).map(fileName))];
+    ph.why = [...new Set(ph.ev.map(e => e.desc).filter(Boolean))];  // what Claude said its commands were for
     ph.label = {
       ask: 'Your request', done: 'Done', plan: 'Planning', explore: 'Looking around',
       change: 'Editing ' + (files.slice(0, 2).join(', ') + (files.length > 2 ? ` +${files.length - 2}` : '') || 'files'),
@@ -1996,7 +1997,7 @@ function viewChange(t, evs, live) {
   const warn = [...flagged].map(([f, why]) => `<span class="k-warn">⚠ <button class="linkbtn" data-area="${esc(areaOf(f))}">${esc(labelOf(f))}</button> changed: ${esc(why)}</span>`).join('');
   tools(`<button class="btn2" id="openall">${[...areas].every(a => S.openAreas.has(a)) && areas.size ? 'Fold all areas' : 'Show all files'}</button>
     <label><input type="checkbox" id="showreads" ${S.showReads ? 'checked' : ''}> Show what it only read</label>
-    ${t.running ? `<span><b>Running now:</b> <span class="code">${esc(trunc(t.running.text, 100))}</span></span>` : ''}${warn}`);
+    ${t.running ? `<span><b>Running now:</b> ${t.running.desc ? `<span title="${esc(t.running.text)}">${esc(t.running.desc)}</span>` : `<span class="code">${esc(trunc(t.running.text, 100))}</span>`}</span>` : ''}${warn}`);
   $('openall').onclick = () => { const all = [...areas].every(a => S.openAreas.has(a)); areas.forEach(a => all ? S.openAreas.delete(a) : S.openAreas.add(a)); render(); };
   $('showreads').onchange = e => { S.showReads = e.target.checked; render(); };
   $('tools').querySelectorAll('.linkbtn').forEach(b => b.onclick = () => { S.openAreas.add(b.dataset.area); render(); });
@@ -2087,7 +2088,7 @@ function viewLive() {
       <pre>python3 -m wiretap --config path/to/that.config.json serve --port 7879</pre>
       <p>Or pick a ${esc(S.g.name)} session from the menu on the right.</p>`);
   } else if (!ids.size && t.running) {
-    showEmpty(`<h2>Claude is running a command</h2><pre>${esc(trunc(t.running.text, 300))}</pre><p>Started ${esc(new Date(t.running.t * 1000).toLocaleTimeString())}. Its step appears when it returns.</p>`);
+    showEmpty(`<h2>${esc(t.running.desc || 'Claude is running a command')}</h2><pre>${esc(trunc(t.running.text, 300))}</pre><p>Started ${esc(new Date(t.running.t * 1000).toLocaleTimeString())}. Its step appears when it returns.</p>`);
   } else if (!ids.size && (t.ended || evs.some(e => e.k === 'run'))) {
     // every step so far ran outside the code (DB queries, API calls); name the tables it touched
     const tables = [...new Map(evs.filter(e => e.k === 'run').flatMap(e => queriedTables(e.text)).map(n => [n.id, n])).values()];
@@ -2108,7 +2109,7 @@ function viewLive() {
   }
   const last = evs[evs.length - 1];
   if (t.running && ids.size && $('tools').hidden)
-    tools(`<span><b>Running now:</b> <span class="code">${esc(trunc(t.running.text, 120))}</span></span>`);
+    tools(`<span><b>Running now:</b> ${t.running.desc ? `<span title="${esc(t.running.text)}">${esc(t.running.desc)}</span>` : `<span class="code">${esc(trunc(t.running.text, 120))}</span>`}</span>`);
   else if (last && !last.file && ['read', 'run'].includes(last.k) && $('tools').hidden)
     tools(`<span><b>This step:</b> ${esc(describeStep(last)[0])}. It's outside the code, so nothing on the map lights up for it.</span>`);
   const sm = t.summary;
@@ -2147,7 +2148,7 @@ function viewLive() {
   const phases = phasesOf(t.events);
   const curPh = phases.find(ph => at - 1 >= ph.from && at - 1 <= ph.to);
   sb.innerHTML = `<div class="stepper-h"><b>Steps</b><span>Step ${at} of ${N}${curPh ? ' · ' + esc(curPh.label) : ''} · <span class="fold-hint"></span></span></div>
-    <div class="steps" id="steps">${phases.map(ph => `<div class="phase ph-${ph.k} ${ph === curPh ? 'on' : ''}"><div class="ph-h" title="${esc(ph.label)}">${esc(ph.label)}${ph.ev.length > 1 ? ` <small>${ph.ev.length}</small>` : ''}</div><div class="ph-steps">${ph.ev.map((e, j) => { const i = ph.from + j; return `<button class="step k-${e.k} ${i + 1 < at ? 'done' : i + 1 === at ? 'cur' : ''}" data-n="${i + 1}" title="${esc(describeStep(e)[0] + ' · ' + evText(e)[1])}"><span class="n">${i + 1}</span><span class="l">${esc(stepLabel(e))}</span></button>`; }).join('')}</div></div>`).join('')}</div>`;
+    <div class="steps" id="steps">${phases.map(ph => `<div class="phase ph-${ph.k} ${ph === curPh ? 'on' : ''}"><div class="ph-h" title="${esc([ph.label, ...ph.why].join('\n'))}">${esc(ph.label)}${ph.ev.length > 1 ? ` <small>${ph.ev.length}</small>` : ''}</div><div class="ph-steps">${ph.ev.map((e, j) => { const i = ph.from + j; return `<button class="step k-${e.k} ${i + 1 < at ? 'done' : i + 1 === at ? 'cur' : ''}" data-n="${i + 1}" title="${esc(describeStep(e)[0] + ' · ' + evText(e)[1])}"><span class="n">${i + 1}</span><span class="l">${esc(stepLabel(e))}</span></button>`; }).join('')}</div></div>`).join('')}</div>`;
   sb.querySelectorAll('.step').forEach(b => b.onclick = () => stepTo(t, +b.dataset.n));
   sb.querySelectorAll('.phase').forEach((el, i) => { el.onmouseenter = () => highlightFiles(phaseFiles(phases[i])); el.onmouseleave = () => highlightFiles(null); });
   const curStep = sb.querySelector('.step.cur'); if (curStep) { const box = $('steps'); box.scrollLeft = curStep.offsetLeft - box.clientWidth / 2 + curStep.offsetWidth / 2; }
@@ -2166,7 +2167,7 @@ function viewLive() {
   const summaryKey = S.sess.id + ':' + ti;
   const sumState = S.summaries[summaryKey];
   // the session as a short story: one line per phase, each one jumps to its first step
-  const story = phases.length > 2 ? `<div><h3>The story so far</h3><ol class="story">${phases.filter(ph => ph.k !== 'ask' && ph.from < at).map(ph => `<li class="ph-${ph.k} ${ph === curPh ? 'on' : ''}" data-n="${ph.from + 1}"><span class="rng">${ph.from + 1}${ph.to > ph.from ? '–' + (ph.to + 1) : ''}</span><span>${esc(ph.label)}${ph.k === 'explore' ? ` <small>${esc([...new Set(ph.ev.filter(e => e.file).map(fileName))].slice(0, 3).join(', '))}</small>` : ''}</span></li>`).join('')}</ol></div>` : '';
+  const story = phases.length > 2 ? `<div><h3>The story so far</h3><ol class="story">${phases.filter(ph => ph.k !== 'ask' && ph.from < at).map(ph => `<li class="ph-${ph.k} ${ph === curPh ? 'on' : ''}" data-n="${ph.from + 1}"><span class="rng">${ph.from + 1}${ph.to > ph.from ? '–' + (ph.to + 1) : ''}</span><span>${esc(ph.label)}${ph.why.length ? ` <small class="why">${esc(ph.why.slice(0, 2).join(' · '))}${ph.why.length > 2 ? ` · +${ph.why.length - 2} more` : ''}</small>` : ph.k === 'explore' ? ` <small>${esc([...new Set(ph.ev.filter(e => e.file).map(fileName))].slice(0, 3).join(', '))}</small>` : ''}</span></li>`).join('')}</ol></div>` : '';
   P.innerHTML = `${stepCard}${story}
     <div class="row-btns">
       <select id="sess" aria-label="Session">${[...new Set(S.sessions.map(s => s.project))].map(pr => `<optgroup label="${esc(S.sessions.find(s => s.project === pr).projectName || pr)}">${S.sessions.filter(s => s.project === pr).map(s => `<option value="${esc(s.id)}" data-p="${esc(pr)}" ${s.id === S.sess.id ? 'selected' : ''}>${s.source === 'editor' ? 'Your own edits' : 'Claude · ' + esc(trunc(s.prompt || s.id, 40))}</option>`).join('')}</optgroup>`).join('')}</select>
