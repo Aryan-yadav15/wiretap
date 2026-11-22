@@ -1865,7 +1865,9 @@ function phasesOf(events) {
     ph.why = [...new Set(ph.ev.map(e => e.desc).filter(Boolean))];  // what Claude said its commands were for
     ph.label = {
       ask: 'Your request', done: 'Done', plan: 'Planning', explore: 'Looking around',
-      change: 'Editing ' + (files.slice(0, 2).join(', ') + (files.length > 2 ? ` +${files.length - 2}` : '') || 'files'),
+      // a phase of only rereading files it's editing (sed -n, grep) names those files instead
+      change: files.length ? 'Editing ' + files.slice(0, 2).join(', ') + (files.length > 2 ? ` +${files.length - 2}` : '')
+        : 'Rereading ' + ([...new Set(ph.ev.flatMap(e => e.file ? [fileName(e)] : []))].slice(0, 2).join(', ') || 'what it changed'),
       check: ph.ev.some(isShot) || ph.ev.some(e => e.k === 'run' && /screenshots/.test(shellWhat(e.text))) ? 'Checking screenshots'
         : ph.ev.some(e => e.k === 'test') ? 'Running tests' : ph.ev.some(e => e.k === 'run' && /Built/.test(shellWhat(e.text))) ? 'Building' : 'Checking',
     }[ph.k];
