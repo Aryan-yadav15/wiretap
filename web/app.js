@@ -1506,8 +1506,8 @@ function evText(e) {
       : `${e.desc || `“${trunc(e.text, 90)}”`}${e.n ? ` · found in ${plural(e.n, 'file')}` : ''}`],
     run: [['', 'shell'], e.desc || trunc(e.text, 90)],
     plan: [['new', 'plan'], `Plan ready · ${plural((e.files || []).length, 'file')}${e.new?.length ? `, ${e.new.length} new` : ''}`],
-    create: [['down', 'new'], `${f} (+${e.add || 0})`],
-    edit: [[e.off ? 'risk' : 'acc', e.via === 'editor' ? 'you' : 'edit'], `${f}${e.add || e.dele ? ` (+${e.add || 0} −${e.dele || 0})` : ''}${fn ? ' · ' + fn : ''}${e.off ? ' · not in plan' : ''}${e.via === 'shell' ? ' · ' + (e.desc || 'via shell') : ''}`],
+    create: [['down', 'new'], `${f}${e.from ? ' · copy of ' + e.from.split('/').pop() : ` (+${e.add || 0})`}`],
+    edit: [[e.off ? 'risk' : 'acc', e.via === 'editor' ? 'you' : e.from ? 'renamed' : 'edit'], `${e.from ? e.from.split('/').pop() + ' → ' : ''}${f}${e.add || e.dele ? ` (+${e.add || 0} −${e.dele || 0})` : ''}${fn ? ' · ' + fn : ''}${e.off ? ' · not in plan' : ''}${e.via === 'shell' ? ' · ' + (e.desc || 'via shell') : ''}`],
     delete: [['risk', 'deleted'], f],
     test: [[e.failed ? 'risk' : 'down', 'test'], e.passed != null ? `${e.passed} passed, ${e.failed} failed` : e.desc || trunc(e.text, 60)],
     stop: [['down', 'done'], 'Claude finished'],
@@ -2058,7 +2058,8 @@ function viewLive() {
     const cls = t.touched[a]?.status === 'created' ? 'new' : (hot(a) && hot(b)) ? 'up' : 'faint';
     edges.push({ a, b, cls, hit: [a, b] });
   }
-  const isQuestion = !touched.length && !(t.planned || []).length;
+  const other = Object.entries(t.other || {});  // project files changed that aren't on the map: configs, docs, renames
+  const isQuestion = !touched.length && !(t.planned || []).length && !other.length;
   const looked = isQuestion ? lookedFrom(evs, rp ? null : t.looked) : null;
   const answer = looked && looked.score.size ? buildStrands(looked) : null;
   if (answer) {
@@ -2080,6 +2081,10 @@ function viewLive() {
     showEmpty(`<h2>Replaying</h2><p>Step ${rp.upto} of ${t.events.length}: nothing looked at yet.</p>`);
   } else if (!ids.size && S.g.note) {
     showEmpty(`<h2>Wiretap can't map this folder</h2><p>${esc(S.g.note)}</p><p>The steps below and the timeline still follow along.</p>`);
+  } else if (!ids.size && other.length) {
+    showEmpty(`<h2>${t.ended ? 'Claude changed' : 'Claude is changing'} ${plural(other.length, 'file')} that ${other.length === 1 ? "isn't" : "aren't"} code</h2>
+      <p>Config, docs and other files aren't drawn on the map, so they're listed here.</p>
+      <ul class="list">${other.map(([p, r]) => item([r.status === 'deleted' ? 'risk' : r.status === 'created' ? 'down' : 'acc', r.status], esc(p.split('/').pop()), r.from ? (r.status === 'renamed' ? 'from ' : 'copy of ') + esc(r.from) : null, p)).join('')}</ul>`);
   } else if (!ids.size && S.sess.cwd && (S.g.root ? !(S.sess.cwd + '/').startsWith(S.g.root + '/') && !(S.g.root + '/').startsWith(S.sess.cwd + '/') : t.events.some(e => e.path && !e.file) && !t.events.some(e => e.file))) {
     // the session works in a folder this map doesn't cover, so none of its files can be drawn
     const home = S.g.toolDir?.match(/^\/(Users|home)\/[^/]+/)?.[0];
@@ -2135,7 +2140,8 @@ function viewLive() {
     const tests = sm.tests ? (sm.tests.failed ? `<span class="k-warn">tests ✗ ${sm.tests.failed} failing</span>` : sm.tests.passed != null ? `<span class="k-down">tests ✓ ${sm.tests.passed} passed</span>` : sm.tests.failed === 0 ? '<span class="k-down">tests ✓ none failing</span>' : 'tests ran') : 'no tests run yet';
     $('readout').innerHTML = `<b>${t.ended ? 'Changed' : 'Changing'}</b> · ${plural(change.files, 'file')} in ${plural(change.areas, 'area')} · <span class="k-up">${change.recheck} to recheck</span>${sm.off_plan.length ? ` · <span class="k-warn">${sm.off_plan.length} outside the plan</span>` : ''}${(sm.stray || []).length ? ` · <span class="k-warn">${sm.stray.length} with no link found</span>` : ''} · ${tests}<small>${lastLine}</small>`;
   }
-  else $('readout').innerHTML = `${lastLine}<small>${plural((t.reads || []).length, 'file')} read · ${sm.edited} edited, ${sm.created} created · ${(sm.fns.changed || 0) + (sm.fns.added || 0) + (sm.fns.removed || 0)} functions changed · <span class="k-up">${sm.ripple_files} other files call changed code</span>${sm.off_plan.length ? ` · <span class="k-warn">${sm.off_plan.length} outside the plan</span>` : ''}</small>`;
+  else if (other.length && !touched.length) $('readout').innerHTML = `<b>${t.ended ? 'Changed' : 'Changing'}</b> · ${plural(other.length, 'file')} that ${other.length === 1 ? "isn't" : "aren't"} code: ${esc(list(other.map(([p]) => p.split('/').pop())))}<small>${lastLine}</small>`;
+  else $('readout').innerHTML = `${lastLine}<small>${plural((t.reads || []).length, 'file')} read · ${sm.edited} edited, ${sm.created} created · ${(sm.fns.changed || 0) + (sm.fns.added || 0) + (sm.fns.removed || 0)} functions changed · <span class="k-up">${sm.ripple_files} other files call changed code</span>${sm.off_plan.length ? ` · <span class="k-warn">${sm.off_plan.length} outside the plan</span>` : ''}${other.length ? ` · ${plural(other.length, 'other file')} changed (not code)` : ''}</small>`;
 
   const P = $('panel');
   const tasks = S.sess.tasks;
@@ -2177,8 +2183,8 @@ function viewLive() {
     </div>
     <div><h3>This request</h3><p title="${esc(t.prompt || '')}">${esc(trunc(t.prompt || 'Session', 160))}</p><p>${t.ended ? 'Finished' : 'Working'} · started ${new Date(t0 * 1000).toLocaleTimeString()}</p></div>
     <div class="stats" ${answer ? 'hidden' : ''}>
-      <div class="stat acc"><b>${sm.edited}</b><span>files edited</span></div>
-      <div class="stat down"><b>${sm.created}</b><span>files created</span></div>
+      <div class="stat acc"><b>${sm.edited + other.filter(([, r]) => r.status === 'edited' || r.status === 'renamed').length}</b><span>files edited</span></div>
+      <div class="stat down"><b>${sm.created + other.filter(([, r]) => r.status === 'created').length}</b><span>files created</span></div>
       <div class="stat acc"><b>${(sm.fns.changed || 0) + (sm.fns.added || 0) + (sm.fns.removed || 0)}</b><span>functions changed</span></div>
       <div class="stat up"><b>${sm.ripple_files}</b><span>files to recheck</span></div>
       <div class="stat warn"><b>${sm.off_plan.length + (sm.stray || []).length}</b><span>${sm.off_plan.length ? 'outside the plan' : 'no link found'}</span></div>
@@ -2189,6 +2195,7 @@ function viewLive() {
     ${links.length ? `<div><h3>How the changed files connect</h3><ul class="list">${links.map(([f, ls]) => item([ls.length ? 'acc' : 'risk', ls.length || '!'], esc(labelOf(f)), ls.length ? esc(ls.map(([o, how]) => `${how} ${labelOf(o)}`).join(' · ')) : 'no link found', null, goAttr({ v: 'file', id: f }))).join('')}</ul></div>` : ''}
     ${touched.length ? `<div><h3>Changed functions</h3><ul class="list">${touched.flatMap(f => Object.entries(t.touched[f].fns).map(([q, st]) => item([st === 'added' ? 'down' : st === 'removed' ? 'risk' : 'acc', st], esc(fnShort(q)), null, I.files.get(f)?.rel || f, st !== 'removed' ? goAttr({ v: 'file', id: f, fn: f.replace('f:', 'fn:') + '#' + q }) : ''))).join('')}</ul></div>` : ''}
     ${(t.looked || []).length ? `<div><h3>Functions Claude looked at</h3><ul class="list">${[...t.looked].reverse().flatMap(x => x.fns.map(f => [x, f])).sort((a, b) => (a[1].how === 'read' ? 0 : 1) - (b[1].how === 'read' ? 0 : 1) || (b[1].score || 0) - (a[1].score || 0)).map(([x, f]) => item(['', f.how === 'read' ? 'read' : 'found'], esc(fnShort(f.name)), null, I.files.get(x.file)?.rel || x.file, goAttr(openRoute(x.file.replace('f:', 'fn:') + '#' + f.name)))).slice(0, 15).join('')}</ul></div>` : ''}
+    ${other.length ? `<div><h3>Other files changed (not on the map)</h3><ul class="list">${other.map(([p, r]) => item([r.status === 'deleted' ? 'risk' : r.status === 'created' ? 'down' : 'acc', r.status], esc(p.split('/').pop()), r.from ? (r.status === 'renamed' ? 'from ' : 'copy of ') + esc(r.from) : null, p)).join('')}</ul></div>` : ''}
     ${ripple.length ? `<div><h3>Calls changed code (recheck)</h3><ul class="list">${ripple.slice(0, 20).map(f => item(['up', 'calls'], esc(labelOf(f)), null, I.files.get(f)?.rel, goAttr({ v: 'file', id: f }))).join('')}</ul></div>` : ''}
     <div class="row-btns"><button class="btn2" id="sumbtn" ${sumState === 'loading' ? 'disabled' : ''}>${sumState === 'loading' ? 'Summarizing…' : 'Summarize with Claude'}</button><span style="font-size:12px;color:var(--muted)">Optional. Runs <span class="code">claude -p</span> on the diff only when clicked.</span></div>
     ${sumState && sumState !== 'loading' ? `<div class="summary-text">${esc(sumState)}</div>` : ''}

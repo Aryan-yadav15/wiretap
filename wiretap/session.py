@@ -2,6 +2,8 @@
 
 import os
 import re
+import shlex
+import subprocess
 import time
 from collections import defaultdict, deque
 
@@ -125,6 +127,83 @@ def final_cwd(cmd, cwd):
     return cwd
 
 
+SKIP_PATH = re.compile(r"/(\.git|node_modules|__pycache__|\.wiretap-cache|\.venv)(/|$)")
+
+
+def shell_writes(cmd, cwd):
+    """Files a shell command changes by name: {path: {"status": edited|created|deleted|renamed, "from": old path}}.
+    Reads mv, cp, rm, touch, sed -i, tee and > / >> redirections (git mv / git rm too); `cd`s are followed."""
+    out = {}
+    for part in split_shell(strip_heredocs(cmd)):
+        part = part.strip()
+        m = re.match(r"cd\s+(['\"]?)([^'\"]+?)\1$", part)
+        if m:
+            cwd = os.path.normpath(os.path.join(cwd, os.path.expanduser(m.group(2))))
+            continue
+        at = lambda p: os.path.normpath(os.path.join(cwd, os.path.expanduser(p)))
+        for m in re.finditer(r"(?<![0-9&<>])>>?\s*(['\"]?)([^\s'\";&|<>]+)\1", part):
+            if not m.group(2).startswith(("/dev/", "&")):
+                out[at(m.group(2))] = {"status": "edited"}
+        try:
+            w = shlex.split(re.split(r"(?<![0-9&])[<>]", part)[0], comments=True)
+        except ValueError:
+            continue
+        while w and re.match(r"^\w+=", w[0]):  # FOO=1 cmd
+            w = w[1:]
+        if w[:1] == ["git"] and w[1:2] in (["mv"], ["rm"]):
+            w = w[1:]
+        args = [a for a in w[1:] if not a.startswith("-")]
+        prog = os.path.basename(w[0]) if w else ""
+        if prog == "mv" and len(args) >= 2:
+            dest = at(args[-1])
+            for src in args[:-1]:
+                to = os.path.join(dest, os.path.basename(src)) if os.path.isdir(dest) else dest
+                out[to] = {"status": "renamed", "from": at(src)}
+        elif prog == "cp" and len(args) >= 2:
+            dest = at(args[-1])
+            for src in args[:-1]:
+                out[os.path.join(dest, os.path.basename(src)) if os.path.isdir(dest) else dest] = {"status": "created", "from": at(src)}
+        elif prog == "rm":
+            out.update({at(a): {"status": "deleted"} for a in args})
+        elif prog == "touch":
+            out.update({at(a): {"status": "created"} for a in args if a not in out})
+        elif prog == "tee":
+            out.update({at(a): {"status": "edited"} for a in args})
+        elif prog == "sed" and any(a == "-i" or a.startswith("-i") for a in w[1:]):
+            out.update({at(a): {"status": "edited"} for a in args[1:] if os.path.isfile(at(a))})
+    return out
+
+
+def git_state(cwd):
+    """{path: (status, mtime, size)} for every file git sees as changed or new under cwd's repo (ignored files left out),
+    or None outside a repo. Two of these, before and after a command, say which files it changed."""
+    try:
+        top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=3).stdout.strip()
+        if not top:
+            return None
+        raw = subprocess.run(["git", "-C", top, "status", "--porcelain", "-uall", "-z"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    # git answers with the real path (/private/var on macOS); paths stay spelled the way the session spells cwd
+    top = os.path.normpath(os.path.join(cwd, os.path.relpath(top, os.path.realpath(cwd))))
+    out, items = {}, raw.split("\0")
+    i = 0
+    while i < len(items):
+        e = items[i]
+        i += 1
+        if len(e) < 4:
+            continue
+        if e[0] in "RC":
+            i += 1  # a rename is followed by its old path
+        p = os.path.join(top, e[3:])
+        try:
+            st = os.stat(p)
+            out[p] = (e[:2], st.st_mtime_ns, st.st_size)
+        except OSError:
+            out[p] = (e[:2], None, None)
+    return out
+
+
 def shell_files(cmd, cwd, stdout=""):
     """Files a shell command looks at. Returns (named, hits, lines, search):
     named  files named in the command (sed -n 1,40p x.py, cat, head, grep … file),
@@ -222,6 +301,7 @@ class Task:
         self.plan_text = None
         self.running = None         # {"text", "t"}: a shell command Claude started that hasn't returned yet
         self.prompt_tried = False   # looked for a missing prompt in the transcript already
+        self.other = {}             # path -> {"status", "from"?}: project files changed that aren't on the map (configs, docs)
 
 
 def _desc(ti):
@@ -242,6 +322,7 @@ class Session:
         self.last_shell = 0
         self.last_desc = None       # what Claude said its latest shell command is for
         self.shell_started = 0      # when it started
+        self.git_seen = None        # git status after the last command (see git_state), to tell what the next one changed
 
     def task(self, t):
         if not self.tasks:
@@ -395,6 +476,8 @@ class Sessions:
                 # only PostToolUse records the step, so show a slow command (a DB query, a build) while it runs
                 task.running = {"text": re.sub(r"^\s*cd\s+\S+\s*&&\s*", "", ti.get("command") or "")[:300], "t": now, "desc": _desc(ti)}
                 sess.last_desc, sess.shell_started = _desc(ti), now
+                if sess.git_seen is None and sess.cwd:
+                    sess.git_seen = git_state(sess.cwd) or {}  # first command: what was already changed before it
                 return True
             return False
         task.running = None
@@ -433,7 +516,16 @@ class Sessions:
             elif tool == "Write":
                 add = _lines(ti.get("content"))
             if not fid:
-                self._event(sess, task, "edit", path=path, add=add, dele=dele, outside=True)
+                if not path.startswith((sess.cwd or "\0").rstrip("/") + "/"):
+                    self._event(sess, task, "edit", path=path, add=add, dele=dele, outside=True)
+                    return True
+                # a file in the project that isn't on the map (a config, a doc): still part of the change
+                was = task.other.get(path)
+                task.other[path] = was if was and was["status"] in ("created", "renamed") else {"status": "edited"}
+                if sess.git_seen is not None:
+                    sess.git_seen.pop(path, None)  # so the next command doesn't report it again
+                    sess.git_seen.update({k: v for k, v in (git_state(os.path.dirname(path)) or {}).items() if k == path})
+                self._event(sess, task, "edit", path=path, add=add, dele=dele, outside=True, unmapped=True)
                 return True
             old, new = rescan(app, rel)
             self.recent_edits[fid] = now
@@ -442,10 +534,12 @@ class Sessions:
         if tool == "Bash":
             # the one-line description Claude gives each command says what the step is for; every step it makes keeps it
             n = len(task.events)
+            other = self._other_changes(sess, task, ti.get("command") or "")
+            m = len(task.events)
             self._on_bash(sess, task, ti, tr, now)
-            # a command that edited files (a script, sed -i) already shows as those edits, not as one more step
-            if [e["k"] for e in task.events[n:]] == ["run"] and any(
-                    e.get("via") == "shell" and e["t"] >= sess.shell_started for e in task.events[:n]):
+            # a command that edited files (a script, sed -i, mv) already shows as those edits, not as one more step
+            if [e["k"] for e in task.events[m:]] == ["run"] and (other or any(
+                    e.get("via") == "shell" and e["t"] >= sess.shell_started for e in task.events[:n])):
                 task.events.pop()
             for ev in task.events[n:] if _desc(ti) else ():
                 ev.setdefault("desc", _desc(ti))
@@ -532,6 +626,33 @@ class Sessions:
             self._event(sess, task, "run", text=text)
         return True
 
+    def _other_changes(self, sess, task, cmd):
+        """Project files a shell command changed that aren't on the map (configs, docs, .gitignore, renames): named in
+        the command, or new or changed in `git status` since the last command. Code on the map is left to the watcher."""
+        if not sess.cwd:
+            return 0
+        found = shell_writes(cmd, sess.shell_cwd or sess.cwd)
+        state = git_state(sess.cwd) if sess.git_seen is not None else None
+        moved = {r["from"] for r in found.values() if r["status"] == "renamed"}  # the old name of a rename isn't a deletion
+        for p, v in (state or {}).items():
+            if sess.git_seen.get(p) != v and p not in found and p not in moved:
+                found[p] = {"status": "deleted" if v[1] is None else "created" if v[0] == "??" and p not in sess.git_seen else "edited"}
+        if state is not None:
+            sess.git_seen = state
+        n = 0
+        root = sess.cwd.rstrip("/") + "/"
+        for p, rec in found.items():
+            if not p.startswith(root) or SKIP_PATH.search(p) or self.file_id(p)[0] or (rec["status"] != "deleted") != os.path.exists(p):
+                continue
+            was = task.other.get(p)
+            if was and was["status"] in ("created", "renamed") and rec["status"] == "edited":
+                rec = was  # still new, or still the renamed file
+            task.other[p] = rec
+            self._event(sess, task, {"created": "create", "deleted": "delete"}.get(rec["status"], "edit"), path=p, outside=True,
+                        unmapped=True, via="shell", **({"from": rec["from"]} if rec.get("from") else {}))
+            n += 1
+        return n
+
     def set_plan(self, sess, task, text):
         task.plan_text = text[:4000]
         mentioned = set(FILE_MENTION.findall(text))
@@ -583,6 +704,7 @@ class Sessions:
         }
 
     def task_view(self, t, gi):
+        rel = lambda p: os.path.relpath(p, self.p.root) if p.startswith(self.p.root.rstrip("/") + "/") else p
         changed_fns = []
         for fid, rec in t.touched.items():
             for q, s in rec["fns"].items():
@@ -603,6 +725,7 @@ class Sessions:
             "events": t.events, "planned": sorted(t.planned), "planned_new": t.planned_new, "plan": t.plan_text,
             "touched": {f: {k: v for k, v in r.items() if k != "baseline"} for f, r in t.touched.items()},
             "reads": sorted(t.reads), "tests": t.tests, "running": t.running,
+            "other": {rel(p): {**r, "from": rel(r["from"])} if r.get("from") else r for p, r in t.other.items()},
             "looked": [{"file": f, "fns": [{"name": q, "how": r["how"], "score": round(r["score"], 2)} for q, r in rec.items()]} for f, rec in t.looked.items()],
             "ripple_files": sorted(ripple_files), "ripple_fns": sorted(ripple_fns)[:400], "links": links,
             "summary": {

@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -339,6 +340,29 @@ class TestLiveSession(FixtureCase):
         self.hook(state, hook_event_name="PostToolUse", tool_name="Bash", tool_input=cmd, tool_response={"stdout": ""})
         self.hook(state, hook_event_name="PostToolUse", tool_name="Bash", tool_input={"command": "ls"})
         self.assertEqual([e.get("desc") for e in task.events[1:]], ["Find where the fee is worked out", None])
+
+    def test_files_that_are_not_code_still_count_as_a_change(self):
+        from wiretap.session import shell_writes
+        w = shell_writes("cd /r && mv a.json b.json && rm -rf dist; echo x > notes.txt 2>/dev/null | tee -a log.txt; "
+                         "python3 - <<'EOF'\nx > not_a_file\nEOF", "/")
+        self.assertEqual(w, {"/r/b.json": {"status": "renamed", "from": "/r/a.json"}, "/r/dist": {"status": "deleted"},
+                             "/r/notes.txt": {"status": "edited"}, "/r/log.txt": {"status": "edited"}})
+        # a rename by mv and an edit by a script, in a git repo: neither file is code on the map
+        subprocess.run(["git", "init", "-q", self.root], check=True)
+        with open(os.path.join(self.root, "local.json"), "w") as fh:
+            fh.write("{}")
+        state = State(self.config)
+        cmd = {"command": f"cd {self.root} && mv local.json mine.config.json && python3 fix.py", "description": "Rename the config"}
+        self.hook(state, hook_event_name="UserPromptSubmit", prompt="Rename the config")
+        self.hook(state, hook_event_name="PreToolUse", tool_name="Bash", tool_input=cmd)
+        os.rename(os.path.join(self.root, "local.json"), os.path.join(self.root, "mine.config.json"))
+        with open(os.path.join(self.root, ".gitignore"), "w") as fh:
+            fh.write("/*.config.json\n")
+        self.hook(state, hook_event_name="PostToolUse", tool_name="Bash", tool_input=cmd, tool_response={"stdout": ""})
+        t = state.sessions.snapshot(state.sessions.by_id["s1"], state.index)["tasks"][-1]
+        self.assertEqual(t["other"], {"mine.config.json": {"status": "renamed", "from": "local.json"},
+                                      ".gitignore": {"status": "created"}})
+        self.assertEqual([(e["k"], e.get("desc")) for e in t["events"][1:]], [("edit", "Rename the config"), ("create", "Rename the config")])
 
     def test_stray_edit_and_imports(self):
         state = State(self.config)
