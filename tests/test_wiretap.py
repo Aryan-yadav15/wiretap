@@ -364,6 +364,24 @@ class TestLiveSession(FixtureCase):
                                       ".gitignore": {"status": "created"}})
         self.assertEqual([(e["k"], e.get("desc")) for e in t["events"][1:]], [("edit", "Rename the config"), ("create", "Rename the config")])
 
+    def test_a_test_file_is_edited_not_created_and_links_to_what_it_imports(self):
+        # tests aren't on the map; an existing one Claude edits is an edit, and it links to the code it imports
+        tdir = os.path.join(self.root, "backend/tests")
+        os.makedirs(tdir)
+        test = os.path.join(tdir, "test_cap.py")
+        with open(test, "w") as fh:
+            fh.write("from app.services.pricing import pay_later_fee\n\n\ndef test_cap():\n    assert pay_later_fee('x') == 0\n")
+        state = State(self.config)
+        self.hook(state, hook_event_name="UserPromptSubmit", prompt="Cap the fee")
+        self.edit(state, "backend/app/services/pricing.py", 'return row.data[0]["amount"]', 'return min(50, row.data[0]["amount"])')
+        self.edit(state, "backend/app/routers/orders.py", 'return row\n', 'return {"row": row}\n')
+        self.edit(state, "backend/tests/test_cap.py", "== 0", "== 50")
+        t = state.sessions.snapshot(state.sessions.by_id["s1"], state.index)["tasks"][-1]
+        self.assertEqual(t["other"], {"backend/tests/test_cap.py": {"status": "edited"}})
+        self.assertNotIn("f:api:backend/tests/test_cap.py", t["touched"])
+        self.assertIn(["backend/tests/test_cap.py", "imported by"], t["links"]["f:api:app/services/pricing.py"])
+        self.assertNotIn("f:api:app/services/pricing.py", t["summary"]["stray"])
+
     def test_stray_edit_and_imports(self):
         state = State(self.config)
         imports = state.graph["imports"]

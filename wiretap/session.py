@@ -7,6 +7,7 @@ import subprocess
 import time
 from collections import defaultdict, deque
 
+from . import py_extract
 from .style_extract import STYLE_EXT
 
 TEST_CMD = re.compile(r"\b(pytest|jest|vitest|npm (run )?test|yarn test|pnpm test|python -m unittest|go test|cargo test)\b")
@@ -172,6 +173,15 @@ def shell_writes(cmd, cwd):
         elif prog == "sed" and any(a == "-i" or a.startswith("-i") for a in w[1:]):
             out.update({at(a): {"status": "edited"} for a in args[1:] if os.path.isfile(at(a))})
     return out
+
+
+def _in_git(path):
+    """Whether git has this file in its last commit."""
+    try:
+        return subprocess.run(["git", "-C", os.path.dirname(path), "ls-files", "--error-unmatch", os.path.basename(path)],
+                              capture_output=True, timeout=3).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def git_state(cwd):
@@ -515,17 +525,17 @@ class Sessions:
                     dele += _lines(e.get("old_string"))
             elif tool == "Write":
                 add = _lines(ti.get("content"))
-            if not fid:
+            if not fid or not self.on_map(path):
                 if not path.startswith((sess.cwd or "\0").rstrip("/") + "/"):
                     self._event(sess, task, "edit", path=path, add=add, dele=dele, outside=True)
                     return True
-                # a file in the project that isn't on the map (a config, a doc): still part of the change
-                was = task.other.get(path)
-                task.other[path] = was if was and was["status"] in ("created", "renamed") else {"status": "edited"}
-                if sess.git_seen is not None:
-                    sess.git_seen.pop(path, None)  # so the next command doesn't report it again
+                # a file in the project that isn't on the map (a config, a doc, a test): still part of the change.
+                # Edit needs a file that's there; Write may make one, unless git already has it
+                new_file = tool in ("Write", "NotebookEdit") and not _in_git(path)
+                self._note_other(sess, task, path, {"status": "created" if new_file else "edited"}, add=add, dele=dele)
+                if sess.git_seen is not None:  # so the next command doesn't report it again
+                    sess.git_seen.pop(path, None)
                     sess.git_seen.update({k: v for k, v in (git_state(os.path.dirname(path)) or {}).items() if k == path})
-                self._event(sess, task, "edit", path=path, add=add, dele=dele, outside=True, unmapped=True)
                 return True
             old, new = rescan(app, rel)
             self.recent_edits[fid] = now
@@ -642,16 +652,34 @@ class Sessions:
         n = 0
         root = sess.cwd.rstrip("/") + "/"
         for p, rec in found.items():
-            if not p.startswith(root) or SKIP_PATH.search(p) or self.file_id(p)[0] or (rec["status"] != "deleted") != os.path.exists(p):
+            if not p.startswith(root) or SKIP_PATH.search(p) or self.on_map(p) or (rec["status"] != "deleted") != os.path.exists(p):
                 continue
-            was = task.other.get(p)
-            if was and was["status"] in ("created", "renamed") and rec["status"] == "edited":
-                rec = was  # still new, or still the renamed file
-            task.other[p] = rec
-            self._event(sess, task, {"created": "create", "deleted": "delete"}.get(rec["status"], "edit"), path=p, outside=True,
-                        unmapped=True, via="shell", **({"from": rec["from"]} if rec.get("from") else {}))
+            self._note_other(sess, task, p, rec, via="shell")
             n += 1
         return n
+
+    def on_map(self, path):
+        """Whether the map reads this file (the watcher reports its changes); tests, configs and docs aren't."""
+        app, rel = self.p.locate(path)
+        return bool(app and app.maps(rel))
+
+    def _note_other(self, sess, task, path, rec, **kw):
+        """Record a project file off the map as part of the change. A Python one keeps what it imports, so a test is
+        linked to the code it tests."""
+        was = task.other.get(path)
+        if was and was["status"] in ("created", "renamed") and rec["status"] == "edited":
+            rec = {**was}  # still new, or still the renamed file
+        if path.endswith(".py") and rec["status"] != "deleted":
+            app, rel = self.p.locate(path)
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    x = py_extract.extract(fh.read(), rel or os.path.basename(path), app.module_of(rel) if app else "")
+                rec["imports"] = sorted(set(x["imports"].values()))
+            except (OSError, SyntaxError, ValueError):
+                pass
+        task.other[path] = rec
+        self._event(sess, task, {"created": "create", "deleted": "delete"}.get(rec["status"], "edit"), path=path, outside=True,
+                    unmapped=True, **({"from": rec["from"]} if rec.get("from") else {}), **kw)
 
     def set_plan(self, sess, task, text):
         task.plan_text = text[:4000]
@@ -715,7 +743,15 @@ class Sessions:
         # how the changed files link to each other; with no plan to compare against, flag the ones with no link found
         alive = [f for f, r in t.touched.items() if r["status"] != "deleted"]
         links = gi.links(alive) if gi else {}
-        stray = sorted(gi.stray(alive) - set(off)) if gi and not t.planned else []
+        # a changed file off the map (a test) that imports a changed file links the two
+        for p, r in t.other.items():
+            for f in alive:
+                _, app_id, frel = f.split(":", 2)
+                app = self.p.app_by_id.get(app_id)
+                mod = app and app.lang == "py" and app.module_of(frel)
+                if mod and any(i == mod or i.startswith(mod + ".") for i in r.get("imports", ())):
+                    links.setdefault(f, []).append([rel(p), "imported by"])
+        stray = sorted(gi.stray(alive) - set(off) - {f for f, ls in links.items() if ls}) if gi and not t.planned else []
         fn_counts = defaultdict(int)
         for rec in t.touched.values():
             for s in rec["fns"].values():
@@ -725,7 +761,7 @@ class Sessions:
             "events": t.events, "planned": sorted(t.planned), "planned_new": t.planned_new, "plan": t.plan_text,
             "touched": {f: {k: v for k, v in r.items() if k != "baseline"} for f, r in t.touched.items()},
             "reads": sorted(t.reads), "tests": t.tests, "running": t.running,
-            "other": {rel(p): {**r, "from": rel(r["from"])} if r.get("from") else r for p, r in t.other.items()},
+            "other": {rel(p): {k: rel(v) if k == "from" else v for k, v in r.items() if k != "imports"} for p, r in t.other.items()},
             "looked": [{"file": f, "fns": [{"name": q, "how": r["how"], "score": round(r["score"], 2)} for q, r in rec.items()]} for f, rec in t.looked.items()],
             "ripple_files": sorted(ripple_files), "ripple_fns": sorted(ripple_fns)[:400], "links": links,
             "summary": {

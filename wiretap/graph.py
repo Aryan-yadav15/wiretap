@@ -156,6 +156,18 @@ class App:
                         out.append(os.path.relpath(os.path.join(dp, f), self.root))
         return sorted(out)
 
+    def maps(self, rel):
+        """Whether the map reads this file: the rules of files(), for one path, without walking the folders."""
+        exts = (".py",) if self.lang == "py" else TS_EXT + style_extract.STYLE_EXT + style_extract.MARKUP_EXT
+        skip = SKIP_DIRS | set(self.cfg.get("skipDirs", []))
+        parts = os.path.normpath(rel).split(os.sep)
+        if not rel.endswith(exts) or rel.endswith(".d.ts") or ".test." in parts[-1] or ".spec." in parts[-1]:
+            return False
+        if any(p in skip or p.startswith((".", "tmpclaude")) for p in parts[:-1]):
+            return False
+        return any(os.path.normpath(inc) == "." or rel == os.path.normpath(inc) or rel.startswith(os.path.normpath(inc) + os.sep)
+                   for inc in self.include)
+
     def module_of(self, rel):
         m = rel[:-3].replace(os.sep, ".")
         return m[: -len(".__init__")] if m.endswith(".__init__") else m
