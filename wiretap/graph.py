@@ -15,6 +15,7 @@ Edges are function level: {"s", "t", "k", "l"?, "line"?, "c"?}
 
 import json
 import os
+import shutil
 import re
 import subprocess
 import time
@@ -91,7 +92,7 @@ def autodetect(root):
             label = name if rel == "." else os.path.basename(d)
             if lang == "ts":
                 try:
-                    with open(os.path.join(d, "package.json")) as fh:
+                    with open(os.path.join(d, "package.json"), encoding="utf-8") as fh:
                         label = json.load(fh).get("name") or label
                 except (OSError, ValueError):
                     pass
@@ -177,7 +178,7 @@ class Project:
     def __init__(self, config_path=None, cfg=None, cache_dir=None):
         """From a config file, or (cfg, cache_dir) for a project Wiretap set up by itself (see autodetect)."""
         if cfg is None:
-            with open(config_path) as fh:
+            with open(config_path, encoding="utf-8") as fh:
                 cfg = json.load(fh)
         self.cfg = cfg
         self.config_path = config_path
@@ -208,7 +209,7 @@ class Project:
     def load_cache(self):
         path = os.path.join(self.cache_dir, "extract.json")
         try:
-            with open(path) as fh:
+            with open(path, encoding="utf-8") as fh:
                 data = json.load(fh)
         except (OSError, ValueError):
             return
@@ -223,7 +224,7 @@ class Project:
         os.makedirs(self.cache_dir, exist_ok=True)
         data = {"config": self.cfg, "format": EXTRACT_FORMAT, "apps": {a.id: {"extract": a.extract, "stamp": a.stamp} for a in self.apps}}
         tmp = os.path.join(self.cache_dir, "extract.json.tmp")
-        with open(tmp, "w") as fh:
+        with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(data, fh)
         os.replace(tmp, os.path.join(self.cache_dir, "extract.json"))
 
@@ -291,7 +292,7 @@ class Project:
                  os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "node_modules", "typescript")]
         cands += [os.path.join(a.root, "node_modules", "typescript") for a in [app] + self.apps if a.lang != "py"]
         try:
-            npm_root = subprocess.run(["npm", "root", "-g"], capture_output=True, text=True, timeout=10).stdout.strip()
+            npm_root = subprocess.run([shutil.which("npm") or "npm", "root", "-g"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10).stdout.strip()
             cands.append(os.path.join(npm_root, "typescript"))
         except (OSError, subprocess.TimeoutExpired):
             pass
@@ -309,7 +310,7 @@ class Project:
             raise RuntimeError(f"{app.id}: TypeScript not found. Set \"typescript\" in the config to a node_modules/typescript folder.")
         payload = {"typescript": ts_mod, "httpClients": app.cfg.get("httpClients", DEFAULT_HTTP_CLIENTS), "adapters": TS_ADAPTERS,
                    "files": [{"abs": os.path.join(app.root, r), "rel": r} for r in rels]}
-        proc = subprocess.run(["node", script], input=json.dumps(payload), capture_output=True, text=True)
+        proc = subprocess.run(["node", script], input=json.dumps(payload), capture_output=True, text=True, encoding="utf-8", errors="replace")
         if proc.returncode != 0:
             raise RuntimeError(f"ts_extract failed for {app.id}: {proc.stderr[-2000:]}")
         return json.loads(proc.stdout)

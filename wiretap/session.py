@@ -188,10 +188,10 @@ def git_state(cwd):
     """{path: (status, mtime, size)} for every file git sees as changed or new under cwd's repo (ignored files left out),
     or None outside a repo. Two of these, before and after a command, say which files it changed."""
     try:
-        top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=3).stdout.strip()
+        top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3).stdout.strip()
         if not top:
             return None
-        raw = subprocess.run(["git", "-C", top, "status", "--porcelain", "-uall", "-z"], capture_output=True, text=True, timeout=5).stdout
+        raw = subprocess.run(["git", "-C", top, "status", "--porcelain", "-uall", "-z"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
     # git answers with the real path (/private/var on macOS); paths stay spelled the way the session spells cwd

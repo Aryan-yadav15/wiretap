@@ -71,7 +71,7 @@ def _short(path):
 def install(path, port, dry):
     settings = {}
     if os.path.exists(path):
-        with open(path) as fh:
+        with open(path, encoding="utf-8") as fh:
             settings = json.load(fh)
     settings = _strip(settings)
     hooks = settings.setdefault("hooks", {})
@@ -90,7 +90,7 @@ def install(path, port, dry):
         if not os.path.exists(backup):
             shutil.copy2(path, backup)
             print(f"Backed up {path} -> {backup}")
-    with open(path, "w") as fh:
+    with open(path, "w", encoding="utf-8") as fh:
         fh.write(text)
     print(f"Installed Wiretap hooks in {_short(path)}. New Claude Code sessions will report to http://127.0.0.1:{port}")
     print("They also get the \"Wiretap live\" button above the prompt and the /wiretap command.")
@@ -100,9 +100,9 @@ def uninstall(path):
     if not os.path.exists(path):
         print("Nothing to remove.")
         return
-    with open(path) as fh:
+    with open(path, encoding="utf-8") as fh:
         settings = json.load(fh)
-    with open(path, "w") as fh:
+    with open(path, "w", encoding="utf-8") as fh:
         fh.write(json.dumps(_strip(settings), indent=2) + "\n")
     print(f"Removed Wiretap hooks and the terminal button from {_short(path)}")
 
@@ -110,7 +110,7 @@ def uninstall(path):
 def _missing_folders(config):
     """Print an error for a project root or app folder that doesn't exist (an unedited example config,
     a typo) instead of serving an empty map. Returns True if any is missing."""
-    with open(config) as fh:
+    with open(config, encoding="utf-8") as fh:
         cfg = json.load(fh)
     root = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(config)), cfg.get("root", ".")))
     missing = [root] if not os.path.isdir(root) else [

@@ -34,7 +34,7 @@ def _deps(app):
     """Dependency names an app declares (package.json, requirements*.txt, pyproject.toml, Pipfile)."""
     names = set()
     try:
-        with open(os.path.join(app.root, "package.json")) as fh:
+        with open(os.path.join(app.root, "package.json"), encoding="utf-8") as fh:
             pkg = json.load(fh)
         for k in ("dependencies", "devDependencies", "peerDependencies"):
             names |= set(pkg.get(k) or {})

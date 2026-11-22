@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import queue
 import re
 import subprocess
@@ -283,7 +284,7 @@ class ProjectState:
         )
         env = dict(os.environ, WIRETAP_SKIP="1")
         try:
-            proc = subprocess.run(["claude", "-p", "--model", "haiku", prompt], input=body, capture_output=True, text=True,
+            proc = subprocess.run([shutil.which("claude") or "claude", "-p", "--model", "haiku", prompt], input=body, capture_output=True, text=True, encoding="utf-8", errors="replace",
                                   timeout=180, env=env, cwd=os.path.dirname(WEB))
         except FileNotFoundError:
             return {"error": "The claude command was not found on PATH."}
@@ -454,7 +455,7 @@ def term_regex(terms):
 
 def _git(cwd, args):
     try:
-        return subprocess.run(["git", "-C", cwd] + args, capture_output=True, text=True, timeout=20).stdout
+        return subprocess.run(["git", "-C", cwd] + args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20).stdout
     except (OSError, subprocess.TimeoutExpired):
         return ""
 

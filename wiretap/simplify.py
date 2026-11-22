@@ -8,6 +8,7 @@ is described again. A flow is cut into steps by layer here; the model only names
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -58,7 +59,7 @@ def claude_haiku(prompt, stdin):
     """The default model call. WIRETAP_SKIP keeps the run off the Live view (ADR 0001)."""
     env = dict(os.environ, WIRETAP_SKIP="1")
     try:
-        proc = subprocess.run(["claude", "-p", "--model", "haiku", prompt], input=stdin, capture_output=True, text=True,
+        proc = subprocess.run([shutil.which("claude") or "claude", "-p", "--model", "haiku", prompt], input=stdin, capture_output=True, text=True, encoding="utf-8", errors="replace",
                               timeout=180, env=env, cwd=TOOL)
     except FileNotFoundError:
         raise DescribeError("The claude command was not found on PATH.")
@@ -130,7 +131,7 @@ class Describer:
         self.busy = set()
         self.data = {"format": FORMAT, "fns": {}, "files": {}, "flows": {}}
         try:
-            with open(self.path) as fh:
+            with open(self.path, encoding="utf-8") as fh:
                 data = json.load(fh)
             if data.get("format") == FORMAT:
                 self.data = data
@@ -141,7 +142,7 @@ class Describer:
         with self.lock:
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
             tmp = self.path + ".tmp"
-            with open(tmp, "w") as fh:
+            with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(self.data, fh)
             os.replace(tmp, self.path)
 

@@ -6,6 +6,7 @@ it. The answer streams back as small events; a follow-up resumes the same Claude
 
 import json
 import os
+import shutil
 import subprocess
 
 TOOLS = ["Read", "Grep", "Glob"]
@@ -42,14 +43,14 @@ def ask(question, root, system, resume=None, model="sonnet", effort="high"):
 
     Closing the generator (the browser stopped listening) kills the claude process.
     """
-    args = ["claude", "-p", "--model", model, "--effort", effort, "--output-format", "stream-json", "--verbose",
+    args = [shutil.which("claude") or "claude", "-p", "--model", model, "--effort", effort, "--output-format", "stream-json", "--verbose",
             "--include-partial-messages", "--tools", *TOOLS, "--allowedTools", *TOOLS, "--append-system-prompt", system]
     if resume:
         args += ["--resume", resume]
     env = dict(os.environ, WIRETAP_SKIP="1")  # its own reads aren't the user's session
     try:
         proc = subprocess.Popen(args + ["--", question], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
-                                text=True, cwd=root, env=env)
+                                text=True, encoding="utf-8", errors="replace", cwd=root, env=env)
     except FileNotFoundError:
         yield {"t": "error", "d": "The claude command was not found on PATH."}
         return
